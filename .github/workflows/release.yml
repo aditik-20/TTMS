@@ -1,0 +1,305 @@
+name: Release - Build & Publish
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build-android-apk:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Setup Java
+        uses: actions/setup-java@v3
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+      
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+      
+      - name: Get dependencies
+        run: flutter pub get
+
+      - name: Configure Android signing
+        if: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          mkdir -p android/keystore
+          echo "$KEYSTORE_BASE64" | base64 --decode > android/keystore/upload-keystore.jks
+          cat > key.properties <<EOF
+          storeFile=android/keystore/upload-keystore.jks
+          storePassword=$KEYSTORE_PASSWORD
+          keyPassword=$KEY_PASSWORD
+          keyAlias=$KEY_ALIAS
+          EOF
+      
+      - name: Build APK
+        run: flutter build apk --split-per-abi --release
+      
+      - name: Upload APK Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: build/app/outputs/flutter-apk/
+
+  build-android-aab:
+    name: Build Android App Bundle (AAB)
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Setup Java
+        uses: actions/setup-java@v3
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+      
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+      
+      - name: Get dependencies
+        run: flutter pub get
+
+      - name: Configure Android signing
+        if: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          mkdir -p android/keystore
+          echo "$KEYSTORE_BASE64" | base64 --decode > android/keystore/upload-keystore.jks
+          cat > key.properties <<EOF
+          storeFile=android/keystore/upload-keystore.jks
+          storePassword=$KEYSTORE_PASSWORD
+          keyPassword=$KEY_PASSWORD
+          keyAlias=$KEY_ALIAS
+          EOF
+      
+      - name: Build AAB
+        run: flutter build appbundle --release
+      
+      - name: Upload AAB Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-aab
+          path: build/app/outputs/bundle/release/
+
+  build-web:
+    name: Build Web App
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+      
+      - name: Get dependencies
+        run: flutter pub get
+      
+      - name: Build Web
+        run: flutter build web --release --web-renderer html
+      
+      - name: Upload Web Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-build
+          path: build/web/
+
+  build-windows:
+    name: Build Windows Executable
+    runs-on: windows-latest
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+      
+      - name: Get dependencies
+        run: flutter pub get
+      
+      - name: Build Windows
+        run: flutter build windows --release
+      
+      - name: Create Windows ZIP
+        shell: pwsh
+        run: |
+          cd build/windows/runner/Release
+          Compress-Archive -Path * -DestinationPath ttms-windows.zip
+          Move-Item ttms-windows.zip C:\ttms-windows.zip
+      
+      - name: Upload Windows Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-exe
+          path: C:/ttms-windows.zip
+
+  build-linux:
+    name: Build Linux App
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev
+      
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+      
+      - name: Get dependencies
+        run: flutter pub get
+      
+      - name: Build Linux
+        run: flutter build linux --release
+      
+      - name: Create Linux TAR
+        run: |
+          cd build/linux/x64/release/bundle
+          tar -czf ttms-linux.tar.gz *
+          mv ttms-linux.tar.gz ../../../../..
+      
+      - name: Upload Linux Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-app
+          path: build/linux/x64/release/bundle/ttms-linux.tar.gz
+
+  create-release:
+    name: Create Release & Publish
+    needs: [build-android-apk, build-android-aab, build-web, build-windows, build-linux]
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      
+      - name: Get Tag Name
+        id: tag
+        run: echo "tag_name=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
+      
+      - name: Generate Changelog
+        id: changelog
+        run: |
+          PREV_TAG=$(git describe --tags --abbrev=0 ${{ steps.tag.outputs.tag_name }}^ 2>/dev/null || echo "")
+          if [ -z "$PREV_TAG" ]; then
+            CHANGELOG=$(git log --oneline --format="%h - %s" | head -20)
+          else
+            CHANGELOG=$(git log $PREV_TAG..${{ steps.tag.outputs.tag_name }} --oneline --format="%h - %s")
+          fi
+          echo "changelog<<EOF" >> $GITHUB_OUTPUT
+          echo "$CHANGELOG" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+      
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+      
+      - name: Create Release
+        uses: softprops/action-gh-release@v1
+        with:
+          tag_name: ${{ steps.tag.outputs.tag_name }}
+          name: ttms Student App ${{ steps.tag.outputs.tag_name }}
+          body: |
+            # ttms Student App Release ${{ steps.tag.outputs.tag_name }}
+            
+            **Release Date:** $(date +%Y-%m-%d)
+            
+            ## What's Changed
+            
+            ${{ steps.changelog.outputs.changelog }}
+            
+            ## Downloads & Installation
+            
+            ### 📱 Mobile
+            - **Android APK**: `app-release.apk` - Direct installation
+            - **Android AAB**: `app-release.aab` - Google Play Store upload
+            
+            ### 🌐 Web
+            - **Web Build**: Cross-platform web version ready for deployment
+            
+            ### 🖥️ Desktop
+            - **Windows**: `ttms-windows.zip` - Extract and run
+            - **Linux**: `ttms-linux.tar.gz` - Extract and run
+            
+            ## Platform Support
+            
+            - ✅ Android (API 21+)
+            - ✅ Web (Chrome, Firefox, Safari)
+            - ✅ Windows 10/11
+            - ✅ Linux (Ubuntu 18.04+)
+            
+            ## Key Features
+            
+            - 🏫 SLIET institutional branding
+            - 🔐 Secure @sliet.edu authentication
+            - 📅 Schedule management system
+            - 📱 Multi-platform support
+            - 🎨 Responsive design
+            - ✅ OTP-based verification
+            
+            ## Installation Instructions
+            
+            **Android:**
+            - Download `app-release.apk`
+            - Enable installation from unknown sources
+            - Install the APK file
+            
+            **Windows:**
+            - Download and extract `ttms-windows.zip`
+            - Run `ttms.exe`
+            
+            **Linux:**
+            - Download and extract `ttms-linux.tar.gz`
+            - Run `./ttms`
+            
+            **Web:**
+            - Use the web build with any web server
+            - Or visit the live demo at our website
+            
+            ---
+            
+            For issues or feedback, please [open an issue](https://github.com/RG-7/ttms/issues).
+          draft: false
+          prerelease: false
+          files: |
+            android-apk/*/*.apk
+            android-aab/release/*.aab
+            web-build/**
+            windows-exe/*.zip
+            linux-app/*.tar.gz
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
